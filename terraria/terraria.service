@@ -1,0 +1,20 @@
+# Thin wrapper, same shape as host/minecraft.service.
+# Does not supervise the process; Docker restart policy does.
+# Never point this unit at /opt/minecraft.
+[Unit]
+Description=Terraria dedicated server (docker compose)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/terraria
+ExecStart=/usr/bin/docker compose -f /opt/terraria/compose.yaml up -d --no-build
+ExecStop=/usr/bin/docker compose -f /opt/terraria/compose.yaml down --timeout 60
+TimeoutStartSec=300
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

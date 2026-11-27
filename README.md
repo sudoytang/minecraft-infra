@@ -22,6 +22,12 @@ Tencent CVM (host, Ubuntu)
 Container shims: `/usr/bin/systemctl` and `/usr/bin/journalctl` (docker/rootfs/usr/bin) map the
 old systemd-style calls used by `minecraft-admin` onto supervisorctl / log files.
 
+A sibling Terraria vanilla dedicated server can run on the same host from
+`terraria/` (compose project `terraria`, `/opt/terraria`, port 7777). It is a
+separate stack; never start it with the Minecraft compose file. See
+`terraria/README.md` before enabling it — host RAM is tight.
+
+
 ### Backups / verification
 | when (Asia/Shanghai) | what | script |
 |---|---|---|
@@ -43,6 +49,7 @@ Failures of any cron job / supervised program POST to the Grok Bot webhook
 | `restore-verify/` | weekly restore test harness | box `/workspace/mc-restore-verify` |
 | `client-pack/` | HMCL/Modrinth client modpack builder + small `.mrpack` | host `~/minecraft-staging` |
 | `legacy/` | retired: `node-afk-bot/` (mineflayer, replaced by Azalea 2026-10-14), `v1-host/` (pre-Docker systemd deployment, replaced by docker v2 2026-10-13) | reference only |
+| `terraria/` | vanilla Terraria dedicated server compose + unit (sidecar, not part of the Minecraft stack) | host `/opt/terraria` |
 | `tools/` | `sync-from-live.sh`, `redact.sh`, `secret-scan.sh` | this repo |
 
 ## Rebuild / deploy

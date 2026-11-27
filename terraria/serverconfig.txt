@@ -1,0 +1,15 @@
+# Official vanilla dedicated-server config.
+# First start auto-creates a medium classic world if world.wld is absent.
+# Leave password unset (no server password).
+world=/root/.local/share/Terraria/Worlds/world.wld
+worldpath=/root/.local/share/Terraria/Worlds
+worldname=World
+autocreate=2
+difficulty=0
+maxplayers=8
+port=7777
+motd=Terraria
+banlist=/config/banlist.txt
+secure=1
+upnp=0
+language=zh-Hans

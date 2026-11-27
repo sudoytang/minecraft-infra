@@ -1,0 +1,46 @@
+# Independent Terraria stack. Do not run this from /opt/minecraft
+# and do not add this service to the Minecraft compose file.
+name: terraria
+services:
+  terraria:
+    # Official PC vanilla dedicated server (not TShock).
+    # ryshe/terraria:latest is TShock — always pin a vanilla-* tag.
+    image: ryshe/terraria:vanilla-1.4.5.8
+    container_name: terraria
+    hostname: terraria
+    restart: unless-stopped
+    stop_grace_period: 60s
+    stdin_open: true
+    tty: true
+    ports:
+      - "7777:7777/tcp"
+      - "7777:7777/udp"
+    volumes:
+      - /opt/terraria/data/worlds:/root/.local/share/Terraria/Worlds
+      - /opt/terraria/data/config:/config
+      - /opt/terraria/data/logs:/terraria-server/logs
+    environment:
+      CONFIGPATH: /config
+      CONFIG_FILENAME: serverconfig.txt
+    # Tight cap so this cannot grow into Paper's reservation.
+    # Medium-world generation can spike; 768m RAM + 256m swap is the budget.
+    mem_limit: 768m
+    memswap_limit: 1024m
+    cpus: "0.5"
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: journald
+      options: {tag: terraria}
+    networks:
+      terraria:
+
+networks:
+  terraria:
+    name: terraria
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.1.0/24
