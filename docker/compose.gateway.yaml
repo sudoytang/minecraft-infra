@@ -65,6 +65,8 @@ services:
     cpus: 0.5
     pids_limit: 128
     cap_drop: [ALL]
+    # read-only bypass so the gateway can read /srv/minecraft/whitelist.json (640, dir 750)
+    cap_add: [DAC_READ_SEARCH]
     security_opt:
       - no-new-privileges:true
     logging:
