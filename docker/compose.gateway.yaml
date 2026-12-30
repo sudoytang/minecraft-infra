@@ -1,0 +1,85 @@
+name: minecraft
+services:
+  minecraft:
+    build: .
+    image: local/minecraft-aio:2
+    container_name: minecraft
+    hostname: mc-container
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 120s
+    environment:
+      JAVA_OPTS: "-Xms1G -Xmx2560M"
+    # On-demand: 25565 is published by the gateway only. Paper (and the
+    # paper-control API on 8765) are reachable only on mcnet.
+    expose:
+      - "25565"
+      - "8765"
+    networks:
+      mcnet:
+        ipv4_address: 172.30.0.10
+    volumes:
+      - /srv/minecraft:/srv/minecraft
+      - sshkeys:/etc/ssh/keys
+      - secrets:/etc/minecraft-secrets
+      - afk:/home/ytang/minecraft-afk-bot
+      - ./gateway/secret:/etc/minecraft-gateway:ro
+      # on-demand scripts (bind-mounted so the image does not need a rebuild)
+      - ./ondemand/supervisord.conf:/etc/supervisor/supervisord.conf:ro
+      - ./ondemand/minecraft-admin:/usr/local/sbin/minecraft-admin:ro
+      - ./ondemand/minecraft-backup:/usr/local/sbin/minecraft-backup:ro
+      - ./ondemand/minecraft-backup-upload:/usr/local/sbin/minecraft-backup-upload:ro
+      - ./ondemand/minecraft-onedrive-weekly:/usr/local/sbin/minecraft-onedrive-weekly:ro
+      - ./ondemand/minecraft-recent-login:/usr/local/sbin/minecraft-recent-login:ro
+      - ./ondemand/minecraft-paper-control:/usr/local/bin/minecraft-paper-control:ro
+      - ./ondemand/minecraft-ondemand:/usr/local/bin/minecraft-ondemand:ro
+    mem_limit: 3200m
+    memswap_limit: 6g
+    cpus: 1.8
+    pids_limit: 768
+    ulimits:
+      nofile: {soft: 65535, hard: 65535}
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, SYS_CHROOT, KILL, AUDIT_WRITE]
+    logging:
+      driver: journald
+      options: {tag: minecraft}
+
+  gateway:
+    image: local/minecraft-gateway:1
+    container_name: mc-gateway
+    restart: unless-stopped
+    depends_on:
+      - minecraft
+    ports:
+      - "25565:25565"
+    volumes:
+      - ./gateway/config:/app/config
+      # directory mount: Paper replaces whitelist.json atomically, a file mount would go stale
+      - /srv/minecraft:/srvdata:ro
+      - /etc/ssl/certs:/etc/ssl/certs:ro
+    networks:
+      mcnet:
+        ipv4_address: 172.30.0.20
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: journald
+      options: {tag: mc-gateway}
+
+networks:
+  mcnet:
+    name: mcnet
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  sshkeys: {name: minecraft-sshkeys}
+  secrets: {name: minecraft-secrets}
+  afk: {name: minecraft-afk}

@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""On-demand lifecycle helper (supervisord program "ondemand").
+
+1. Tracks the last time a REAL player (not bot_7e3a9c / bot_nether1) logged in
+   to Paper, in /srv/minecraft/backups/.last-real-login (epoch seconds).
+   Source: Paper's logs ("<name>[/ip:port] logged in with entity id").
+   The backups/ directory is excluded from backup archives and lives on the
+   /srv/minecraft bind mount, so the marker survives Paper and container restarts.
+   While a real player is online the marker is refreshed every loop, so a player
+   who stays online for more than 24h still counts.
+2. AFK bots follow Paper: starts supervisord program afk-azalea once Paper is
+   ready (port 25565 open), stops it when Paper is down. A manual
+   "minecraft-admin afk stop" is respected until Paper next goes down.
+"""
+from __future__ import annotations
+
+import glob
+import gzip
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+LOG_DIR = "/srv/minecraft/logs"
+MARKER = os.environ.get("LAST_LOGIN_MARKER", "/srv/minecraft/backups/.last-real-login")
+STATE = "/var/lib/minecraft-ondemand/logstate.json"
+MANUAL_OFF = "/var/run/minecraft/afk-manual-off"
+BOTS = {"bot_7e3a9c", "bot_nether1"}
+INTERVAL = 5
+SUPERVISORCTL = ["supervisorctl", "-c", "/etc/supervisor/supervisord.conf"]
+
+LOGIN_RE = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\] \[Server thread/INFO\]: ([A-Za-z0-9_]{1,16})\[/[^\]]*\] logged in with entity id")
+DATE_RE = re.compile(r"^(\d{4}-\d\d-\d\d)")
+
+
+def log(msg: str) -> None:
+    print(f"ondemand: {time.strftime('%Y-%m-%dT%H:%M:%S%z')} {msg}", flush=True)
+
+
+def sc(*args: str) -> str:
+    p = subprocess.run(SUPERVISORCTL + list(args), capture_output=True, text=True)
+    return (p.stdout + p.stderr).strip()
+
+
+def prog_state(name: str) -> str:
+    parts = sc("status", name).split()
+    return parts[1] if len(parts) >= 2 else "UNKNOWN"
+
+
+def port_open() -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", 25565), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def read_marker() -> float:
+    try:
+        with open(MARKER) as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def write_marker(ts: float, who: str) -> None:
+    if ts <= read_marker():
+        return
+    os.makedirs(os.path.dirname(MARKER), exist_ok=True)
+    tmp = MARKER + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{int(ts)} {time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(ts))} {who}\n")
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, MARKER)
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st: dict) -> None:
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def scan_file_lines(path: str):
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            yield line
+
+
+def logins_in_lines(lines, day: str):
+    """Yield (epoch, name) for real-player logins. day = YYYY-MM-DD of the log."""
+    for line in lines:
+        m = LOGIN_RE.match(line)
+        if not m or m.group(4) in BOTS:
+            continue
+        h, mi, s, name = m.groups()
+        try:
+            ts = time.mktime(time.strptime(f"{day} {h}:{mi}:{s}", "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        yield ts, name
+
+
+def bootstrap_from_history() -> None:
+    """Look through rotated logs (newest first) for the latest real login."""
+    files = sorted(glob.glob(os.path.join(LOG_DIR, "*.log.gz")), reverse=True)
+    latest = os.path.join(LOG_DIR, "latest.log")
+    best = (0.0, "")
+    for path in ([latest] if os.path.exists(latest) else []) + files:
+        base = os.path.basename(path)
+        if base == "latest.log":
+            day = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+            # latest.log may span midnight only until rotation; use file mtime date is fine
+        else:
+            dm = DATE_RE.match(base)
+            if not dm:
+                continue
+            day = dm.group(1)
+        try:
+            for ts, name in logins_in_lines(scan_file_lines(path), day):
+                if ts > best[0]:
+                    best = (ts, name)
+        except OSError:
+            continue
+        if best[0] and base != "latest.log":
+            # rotated files are newest-first; once a day had a login, older days cannot be newer
+            if best[0] >= time.mktime(time.strptime(day, "%Y-%m-%d")):
+                break
+    if best[0]:
+        write_marker(best[0], best[1])
+        log(f"history scan: last real login {best[1]} at {time.strftime('%F %T', time.localtime(best[0]))}")
+    else:
+        log("history scan: no real-player login found in logs")
+
+
+def follow_latest(st: dict) -> None:
+    path = os.path.join(LOG_DIR, "latest.log")
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return
+    inode = stat.st_ino
+    offset = int(st.get("offset", 0))
+    if st.get("inode") != inode or offset > stat.st_size:
+        offset = 0  # rotated/truncated: read the new file from the start
+    if offset == stat.st_size:
+        st["inode"] = inode
+        return
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read()
+    # keep incomplete trailing line for next round
+    cut = data.rfind(b"\n")
+    if cut < 0:
+        return
+    chunk = data[: cut + 1].decode("utf-8", "replace")
+    st["offset"] = offset + cut + 1
+    st["inode"] = inode
+    day = time.strftime("%Y-%m-%d", time.localtime(stat.st_mtime))
+    for ts, name in logins_in_lines(chunk.splitlines(), day):
+        # a login line cannot be in the future; if the date guess is off by a day, clamp
+        if ts > time.time() + 120:
+            ts -= 86400
+        write_marker(ts, name)
+        log(f"real login: {name}")
+
+
+def real_players_online() -> bool:
+    try:
+        p = subprocess.run(["/usr/local/sbin/minecraft-rcon", "list"], capture_output=True, text=True, timeout=8)
+    except Exception:  # noqa: BLE001
+        return False
+    if p.returncode != 0:
+        return False
+    # "There are N of a max of M players online: a, b"
+    _, _, names = p.stdout.partition(":")
+    players = [n.strip() for n in names.replace("\n", ",").split(",") if n.strip()]
+    return any(n not in BOTS for n in players)
+
+
+def manage_bots(prev_paper_up: bool | None) -> bool:
+    paper_up = prog_state("paper") == "RUNNING" and port_open()
+    bots = prog_state("afk-azalea")
+    if paper_up:
+        if prev_paper_up is False:
+            # Paper came back: manual-off from the previous session no longer applies
+            try:
+                os.remove(MANUAL_OFF)
+            except FileNotFoundError:
+                pass
+        if bots not in ("RUNNING", "STARTING") and not os.path.exists(MANUAL_OFF):
+            log(f"paper is up, afk-azalea is {bots}: starting AFK bots")
+            log(sc("start", "afk-azalea"))
+    else:
+        if bots in ("RUNNING", "STARTING", "BACKOFF"):
+            log(f"paper is down, afk-azalea is {bots}: stopping AFK bots")
+            log(sc("stop", "afk-azalea"))
+        if prev_paper_up:
+            try:
+                os.remove(MANUAL_OFF)
+            except FileNotFoundError:
+                pass
+    return paper_up
+
+
+def main() -> int:
+    if not os.path.exists(MARKER):
+        bootstrap_from_history()
+    st = load_state()
+    if not st:
+        # first start: do not replay latest.log history twice; bootstrap already scanned it
+        try:
+            s = os.stat(os.path.join(LOG_DIR, "latest.log"))
+            st = {"inode": s.st_ino, "offset": s.st_size}
+        except OSError:
+            st = {}
+    prev_paper_up: bool | None = None
+    last_online_check = 0.0
+    while True:
+        try:
+            follow_latest(st)
+            save_state(st)
+            if time.time() - last_online_check >= 60:
+                last_online_check = time.time()
+                if prog_state("paper") == "RUNNING" and real_players_online():
+                    write_marker(time.time(), "online")
+            prev_paper_up = manage_bots(prev_paper_up)
+        except Exception as exc:  # noqa: BLE001
+            log(f"loop error: {exc}")
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "bootstrap":
+        bootstrap_from_history()
+        raise SystemExit(0)
+    raise SystemExit(main())

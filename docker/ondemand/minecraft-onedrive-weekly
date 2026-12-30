@@ -1,0 +1,27 @@
+#!/bin/bash
+# Weekly: upload newest local archive to OneDrive. Never deletes anything remotely.
+set -euo pipefail
+# On-demand mode: skip (exit 0) when no real player logged in within 24h.
+if [[ "${BACKUP_FORCE:-0}" != 1 ]] && [[ -x /usr/local/sbin/minecraft-recent-login ]]; then
+  if ! /usr/local/sbin/minecraft-recent-login --hours 24; then
+    echo "skipped: no logins in 24h"
+    exit 0
+  fi
+fi
+backup_dir=/srv/minecraft/backups
+remote_dir="onedrive:MCBackups/minecraft-weekly"
+config=/etc/rclone/rclone.conf
+# don't race an archive being written
+while [[ -e /var/run/minecraft/minecraft-backup.active ]]; do sleep 10; done
+shopt -s nullglob
+archives=("$backup_dir"/minecraft-*.tar.gz)
+((${#archives[@]})) || { echo "No local archives."; exit 0; }
+newest=$(ls -1t "${archives[@]}" | head -1); name=$(basename "$newest")
+if rclone --config "$config" lsf "$remote_dir/$name" 2>/dev/null | grep -qx "$name"; then
+  echo "$name already on OneDrive, skip."; exit 0
+fi
+echo "Uploading $name"
+nice -n 19 ionice -c3 rclone --config "$config" copyto "$newest" "$remote_dir/$name" \
+  --bwlimit 4M --onedrive-chunk-size 10M --retries 5 --low-level-retries 20 \
+  --stats 5m --stats-one-line -v
+echo "Uploaded $name"

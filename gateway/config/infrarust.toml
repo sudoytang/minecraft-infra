@@ -1,0 +1,23 @@
+bind = "0.0.0.0:25565"
+servers_dir = "/app/config/servers"
+plugins_dir = "/app/config/plugins"
+unknown_domain_behavior = "default_motd"
+max_connections_per_ip = 32
+
+[rate_limit]
+enabled = true
+max_connections = 20
+window = "10s"
+status_max = 300
+status_window = "10s"
+
+# No Velocity forwarding: the AFK bots connect straight to Paper on
+# 127.0.0.1:25565 inside the Minecraft container, and Paper rejects direct
+# connections when Velocity forwarding is enabled. Paper is not published on
+# any host port; it is reachable only from this Docker network.
+[forwarding]
+mode = "none"
+
+[default_motd.online]
+text = "§6Private Paper Server"
+version_name = "Paper 26.2"

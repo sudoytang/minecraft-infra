@@ -1,0 +1,20 @@
+[timing]
+start_timeout_seconds = 240
+title_refresh_interval_seconds = 3
+show_waiting_count = true
+
+[whitelist]
+path = "/srvdata/whitelist.json"
+never_wake = ["bot_7e3a9c", "bot_nether1"]
+not_whitelisted_kick = "&c你不在服务器白名单中。"
+
+[messages]
+starting_title = "&e服务器启动中"
+starting_subtitle = "&7请稍候&f{dots}"
+stopping_title = "&e服务器正在关闭"
+stopping_subtitle = "&7等待关闭完成后重新启动&f{dots}"
+ready_title = "&a服务器已就绪"
+ready_subtitle = "&7正在进入..."
+failed_kick = "&c服务器启动失败，请稍后再试。"
+timeout_kick = "&c服务器启动超时，请稍后再试。"
+waiting_action_bar = "&7{count} 人正在等待服务器启动"

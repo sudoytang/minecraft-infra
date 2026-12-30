@@ -1,0 +1,43 @@
+#!/bin/bash
+# minecraft-recent-login [--hours N] [--explain]
+# Exit 0 if a real player (not bot_7e3a9c / bot_nether1) logged in within the
+# last N hours (default 24) or is online right now; exit 1 otherwise.
+# Never starts Paper. Used by the backup jobs to decide whether to run.
+set -u
+hours=24
+explain=no
+while (($#)); do
+  case "$1" in
+    --hours) hours=$2; shift ;;
+    --explain) explain=yes ;;
+  esac
+  shift
+done
+marker=/srv/minecraft/backups/.last-real-login
+now=$(date +%s)
+last=0
+if [[ -r $marker ]]; then
+  last=$(awk '{print $1; exit}' "$marker" 2>/dev/null || echo 0)
+  [[ $last =~ ^[0-9]+$ ]] || last=0
+fi
+window=$((hours * 3600))
+say() { [[ $explain == yes ]] && echo "$*"; return 0; }
+if (( last > 0 && now - last <= window )); then
+  say "recent login: $(date -d "@$last" -Is) ($(( (now - last) / 60 )) min ago)"
+  exit 0
+fi
+# Safety net: a real player online right now (only checked if Paper is running;
+# rcon never starts Paper).
+if supervisorctl -c /etc/supervisor/supervisord.conf status paper 2>/dev/null | grep -q RUNNING; then
+  names=$(/usr/local/sbin/minecraft-rcon list 2>/dev/null | sed 's/.*online://' | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | grep -v -x -e bot_7e3a9c -e bot_nether1 || true)
+  if [[ -n $names ]]; then
+    say "real player online now: $(echo $names)"
+    exit 0
+  fi
+fi
+if (( last > 0 )); then
+  say "last real login: $(date -d "@$last" -Is) (more than ${hours}h ago)"
+else
+  say "no real login recorded"
+fi
+exit 1

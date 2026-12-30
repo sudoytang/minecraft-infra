@@ -1,0 +1,861 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1d7f865..2a2e3b5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2189,6 +2189,7 @@ dependencies = [
+  "dashmap",
+  "infrarust-api",
+  "serde",
++ "serde_json",
+  "tokio",
+  "toml",
+  "tracing",
+diff --git a/crates/infrarust-core/src/limbo/handler_chain.rs b/crates/infrarust-core/src/limbo/handler_chain.rs
+index c863620..482d7fc 100644
+--- a/crates/infrarust-core/src/limbo/handler_chain.rs
++++ b/crates/infrarust-core/src/limbo/handler_chain.rs
+@@ -29,6 +29,7 @@ use super::keepalive::{
+     KeepAliveState, KeepAliveTick, extract_keepalive_id, is_keepalive_response,
+ };
+ use super::session::LimboSessionImpl;
++use super::commands::send_limbo_command_tree;
+ use super::spawn::send_spawn_sequence;
+ use super::virtual_session::VirtualSessionCore;
+ use crate::error::CoreError;
+@@ -106,6 +107,21 @@ pub(crate) async fn run_handler_chain(
+                         return LimboExit::Kick(Component::text("Internal error"));
+                     }
+                     spawn_sent = true;
++                    // Auth's /login and /register are not in CommandManager, and
++                    // limbo has no backend CCommands packet to rewrite. Announce
++                    // them so 1.13+ clients drop the red unknown-command hint.
++                    // Execution still goes to the handler's on_command because
++                    // AuthHandler::allows_proxy_commands is false.
++                    if ctx.services.config.announce_proxy_commands
++                        && let Err(e) = send_limbo_command_tree(
++                            &mut io.client,
++                            ctx.version(),
++                            ctx.registry(),
++                        )
++                        .await
++                    {
++                        tracing::warn!(error = %e, "failed to send limbo command tree");
++                    }
+                 }
+                 let hold = Hold { timeout, complete };
+                 match wait_for_hold(ctx, io, limbo, handler.as_ref(), hold).await {
+diff --git a/crates/infrarust-core/src/limbo/mod.rs b/crates/infrarust-core/src/limbo/mod.rs
+index 8b3c68e..6b11d87 100644
+--- a/crates/infrarust-core/src/limbo/mod.rs
++++ b/crates/infrarust-core/src/limbo/mod.rs
+@@ -1,4 +1,5 @@
+ pub(crate) mod chat;
++mod commands;
+ pub(crate) mod engine;
+ pub(crate) mod handler_chain;
+ pub(crate) mod keepalive;
+diff --git a/crates/infrarust-core/src/limbo/spawn.rs b/crates/infrarust-core/src/limbo/spawn.rs
+index ad48b13..7a450de 100644
+--- a/crates/infrarust-core/src/limbo/spawn.rs
++++ b/crates/infrarust-core/src/limbo/spawn.rs
+@@ -29,6 +29,9 @@ const LIMBO_DIMENSION_NAME: &str = "minecraft:the_end";
+ const LIMBO_DIMENSION_ID: i32 = 2;
+ const LIMBO_PLAYER_ENTITY_ID: i32 = 1;
+ const LIMBO_NUM_SECTIONS: usize = 16;
++// JoinGame view_distance is 2. 26.2's ClientChunkLoadProgress waits until
++// the client's chunk map for that radius is filled (or 30s timeout).
++const LIMBO_VIEW_DISTANCE: i32 = 2;
+ const LIMBO_DIM: DimensionInfo = DimensionInfo::Legacy(1);
+ 
+ #[derive(Clone, Copy)]
+@@ -101,10 +104,15 @@ async fn send_modern_with_join(
+     registry: &PacketRegistry,
+     online_mode: bool,
+ ) -> Result<(), CoreError> {
++    // Vanilla / 1.20.2+ order: JoinGame, then SetCenterChunk +
++    // GameEvent START_WAITING_CHUNKS + chunk batch, then Player Position.
++    // Sending the teleport *before* the chunk batch leaves 26.2 clients on
++    // ReceivingLevelScreen ("Loading terrain") until that screen times out.
++    // send_modern_switch already used the correct order.
+     send_join_game(client, version, registry, online_mode).await?;
+     send_spawn_position(client, version, registry).await?;
+-    send_player_position(client, version, registry).await?;
+-    send_modern_chunk_setup(client, version, registry).await
++    send_modern_chunk_setup(client, version, registry).await?;
++    send_player_position(client, version, registry).await
+ }
+ 
+ async fn send_modern_switch(
+@@ -140,7 +148,7 @@ async fn send_pre_1_16_with_join(
+         .write_frame(&respawn_frame(&LIMBO_DIM, version, registry)?)
+         .await?;
+     send_player_position(client, version, registry).await?;
+-    send_chunk(client, version, registry).await
++    send_chunk(client, version, registry, 0, 0).await
+ }
+ 
+ async fn send_pre_1_16_switch(
+@@ -159,7 +167,7 @@ async fn send_pre_1_16_switch(
+         .write_frame(&respawn_frame(&LIMBO_DIM, version, registry)?)
+         .await?;
+     send_player_position(client, version, registry).await?;
+-    send_chunk(client, version, registry).await
++    send_chunk(client, version, registry, 0, 0).await
+ }
+ 
+ async fn send_legacy_with_join(
+@@ -170,7 +178,7 @@ async fn send_legacy_with_join(
+ ) -> Result<(), CoreError> {
+     send_join_game(client, version, registry, online_mode).await?;
+     send_player_position(client, version, registry).await?;
+-    send_chunk(client, version, registry).await
++    send_chunk(client, version, registry, 0, 0).await
+ }
+ 
+ async fn send_legacy_switch(
+@@ -195,7 +203,7 @@ async fn send_legacy_switch(
+             .await?;
+     }
+     send_player_position(client, version, registry).await?;
+-    send_chunk(client, version, registry).await
++    send_chunk(client, version, registry, 0, 0).await
+ }
+ 
+ async fn send_join_game(
+@@ -233,10 +241,12 @@ async fn send_chunk(
+     client: &mut ClientBridge,
+     version: ProtocolVersion,
+     registry: &PacketRegistry,
++    chunk_x: i32,
++    chunk_z: i32,
+ ) -> Result<(), CoreError> {
+     let chunk = CChunkData {
+-        chunk_x: 0,
+-        chunk_z: 0,
++        chunk_x,
++        chunk_z,
+         num_sections: LIMBO_NUM_SECTIONS,
+     };
+     let frame = encode_packet(&chunk, version, registry)?;
+@@ -265,9 +275,16 @@ async fn send_modern_chunk_setup(
+     let frame = encode_packet(&CChunkBatchStart, version, registry)?;
+     client.write_frame(&frame).await?;
+ 
+-    send_chunk(client, version, registry).await?;
++    let radius = LIMBO_VIEW_DISTANCE;
++    let mut batch_size = 0i32;
++    for chunk_x in -radius..=radius {
++        for chunk_z in -radius..=radius {
++            send_chunk(client, version, registry, chunk_x, chunk_z).await?;
++            batch_size += 1;
++        }
++    }
+ 
+-    let batch_done = CChunkBatchFinished { batch_size: 1 };
++    let batch_done = CChunkBatchFinished { batch_size };
+     let frame = encode_packet(&batch_done, version, registry)?;
+     client.write_frame(&frame).await
+ }
+@@ -323,8 +340,8 @@ pub(crate) fn build_limbo_join_game(
+         gamemode: 2, // adventure
+         previous_gamemode: -1,
+         max_players: 1,
+-        view_distance: 2,
+-        simulation_distance: 2,
++        view_distance: LIMBO_VIEW_DISTANCE,
++        simulation_distance: LIMBO_VIEW_DISTANCE,
+         reduced_debug_info: false,
+         enable_respawn_screen: true,
+         do_limited_crafting: false,
+diff --git a/crates/infrarust_server_manager/src/crafty.rs b/crates/infrarust_server_manager/src/crafty.rs
+index 66a4b34..cf11a03 100644
+--- a/crates/infrarust_server_manager/src/crafty.rs
++++ b/crates/infrarust_server_manager/src/crafty.rs
+@@ -29,11 +29,18 @@ impl CraftyProvider {
+             self.api_url, self.server_id
+         );
+ 
++        // stop/restart wait for a graceful Minecraft shutdown (lab: rcon + docker -t 45)
++        let timeout = if action == "stop_server" || action == "restart_server" {
++            std::time::Duration::from_secs(60)
++        } else {
++            HTTP_TIMEOUT
++        };
++
+         let resp = self
+             .http_client
+             .post(&url)
+             .bearer_auth(&self.api_key)
+-            .timeout(HTTP_TIMEOUT)
++            .timeout(timeout)
+             .send()
+             .await?;
+ 
+@@ -65,7 +72,11 @@ impl ServerProvider for CraftyProvider {
+ 
+             let body: serde_json::Value =
+                 check_response(resp, "Crafty stats").await?.json().await?;
+-            let Some(running) = body["data"]["running"].as_bool() else {
++            let data = &body["data"];
++            if data["stopping"].as_bool() == Some(true) {
++                return Ok(ProviderStatus::Stopping);
++            }
++            let Some(running) = data["running"].as_bool() else {
+                 tracing::warn!(
+                     server_id = %self.server_id,
+                     "failed to extract running status from Crafty response, defaulting to Unknown"
+diff --git a/crates/infrarust_server_manager/src/monitor.rs b/crates/infrarust_server_manager/src/monitor.rs
+index 6bc62cb..8c3927c 100644
+--- a/crates/infrarust_server_manager/src/monitor.rs
++++ b/crates/infrarust_server_manager/src/monitor.rs
+@@ -27,7 +27,11 @@ pub async fn monitor_server(
+     let mut fast_poll = false;
+ 
+     loop {
+-        let interval = if fast_poll {
++        let in_transit = matches!(
++            service.get_state(&server_id),
++            Some(ServerState::Starting | ServerState::Stopping)
++        );
++        let interval = if fast_poll || in_transit {
+             service.get_poll_interval(&server_id)
+         } else {
+             service.get_poll_interval(&server_id) * SLOW_POLL_FACTOR
+@@ -124,6 +128,8 @@ async fn check_auto_shutdown(service: &ServerManagerService, server_id: &str, pl
+             server = %server_id,
+             "auto-shutdown: no players for shutdown_after duration"
+         );
++        // Mark Stopping immediately so a concurrent login does not see Online.
++        let _ = service.mark_stopping_if_online(server_id);
+         if let Err(e) = service.stop_server(server_id).await {
+             tracing::warn!(server = %server_id, "auto-shutdown failed: {e}");
+         }
+diff --git a/crates/infrarust_server_manager/src/service.rs b/crates/infrarust_server_manager/src/service.rs
+index 659b724..d23be03 100644
+--- a/crates/infrarust_server_manager/src/service.rs
++++ b/crates/infrarust_server_manager/src/service.rs
+@@ -409,11 +409,9 @@ impl ServerManagerService {
+         let start = match entry.state {
+             ServerState::Online | ServerState::Starting => return Ok(()),
+             ServerState::Stopping => {
+-                return Err(ServerManagerError::InvalidState {
+-                    server_id: server_id.to_string(),
+-                    state: ServerState::Stopping,
+-                    action: "start".to_string(),
+-                });
++                // A login during shutdown should wait for stop to finish, then
++                // start. The server-wake plugin re-issues wake() on Sleeping.
++                return Ok(());
+             }
+             ServerState::Sleeping | ServerState::Crashed | ServerState::Unknown => {
+                 self.start_unless_throttled(entry, server_id, None)?
+@@ -517,28 +515,58 @@ impl ServerManagerService {
+     /// Returns [`ServerManagerError::ServerNotFound`] if the server ID is unknown,
+     /// or a provider-specific error if the stop command fails.
+     pub async fn stop_server(&self, server_id: &str) -> Result<(), ServerManagerError> {
+-        let (provider, old_state) = {
++        let (provider, old_state, already_stopping) = {
+             let mut entry = self.entry_mut(server_id)?;
+-
+             let old = entry.state;
+-            entry.set_state(ServerState::Stopping);
+-            (Arc::clone(&entry.provider), old)
++            if old == ServerState::Sleeping {
++                return Ok(());
++            }
++            let already_stopping = old == ServerState::Stopping;
++            if !already_stopping {
++                entry.set_state(ServerState::Stopping);
++            }
++            (Arc::clone(&entry.provider), old, already_stopping)
+         };
+ 
+-        self.fire_state_change(server_id, old_state, ServerState::Stopping);
++        if !already_stopping {
++            self.fire_state_change(server_id, old_state, ServerState::Stopping);
++        }
+ 
+         if let Err(e) = provider.stop().await {
+-            if let Some(mut entry) = self.entries.get_mut(server_id) {
+-                entry.set_state(old_state);
++            // The provider may have timed out after shutdown already started.
++            // Only revert if the backend still looks like it is up.
++            let still_up = matches!(
++                self.check_provider_status(server_id).await,
++                Ok(ProviderStatus::Running) | Ok(ProviderStatus::Starting)
++            );
++            if still_up {
++                if let Some(mut entry) = self.entries.get_mut(server_id) {
++                    if entry.state == ServerState::Stopping {
++                        entry.set_state(old_state);
++                    }
++                }
++                self.fire_state_change(server_id, ServerState::Stopping, old_state);
++                return Err(e);
+             }
+-            self.fire_state_change(server_id, ServerState::Stopping, old_state);
+-            return Err(e);
++            tracing::warn!(
++                server = %server_id,
++                error = %e,
++                "stop request returned an error but the backend is no longer running; treating as stopped"
++            );
+         }
+ 
++        // A concurrent poll may already have moved us to Sleeping, or a
++        // waiting player may already have started a new boot.
+         if let Some(mut entry) = self.entries.get_mut(server_id) {
+-            entry.set_state(ServerState::Sleeping);
++            if entry.state == ServerState::Starting || entry.state == ServerState::Online {
++                return Ok(());
++            }
+             entry.last_player_seen = None;
+             entry.throttle.stop_requested(Instant::now());
++            if entry.state == ServerState::Sleeping {
++                return Ok(());
++            }
++            entry.set_state(ServerState::Sleeping);
+         }
+ 
+         self.fire_state_change(server_id, ServerState::Stopping, ServerState::Sleeping);
+@@ -546,6 +574,24 @@ impl ServerManagerService {
+         Ok(())
+     }
+ 
++    /// Flip Online → Stopping before the provider stop is issued, so a
++    /// concurrent login does not see Online and get forwarded onto a dying process.
++    pub(crate) fn mark_stopping_if_online(&self, server_id: &str) -> bool {
++        let old = {
++            let Some(mut entry) = self.entries.get_mut(server_id) else {
++                return false;
++            };
++            if entry.state != ServerState::Online {
++                return false;
++            }
++            let old = entry.state;
++            entry.set_state(ServerState::Stopping);
++            old
++        };
++        self.fire_state_change(server_id, old, ServerState::Stopping);
++        true
++    }
++
+     #[allow(clippy::needless_pass_by_value)]
+     pub fn start_monitoring(
+         self: &Arc<Self>,
+@@ -619,6 +665,19 @@ impl ServerManagerService {
+                 _ => {}
+             }
+ 
++            // A requested stop must stay Stopping until the process is actually
++            // down. Crafty still reports running=true while rcon/docker stop
++            // are in flight; flipping back to Online would let a player join
++            // a server that is about to die.
++            if entry.state == ServerState::Stopping
++                && matches!(
++                    new_status,
++                    ProviderStatus::Running | ProviderStatus::Starting | ProviderStatus::Unknown
++                )
++            {
++                return None;
++            }
++
+             let new_state = ServerState::from(new_status);
+             let old_state = entry.state;
+ 
+@@ -1067,4 +1126,34 @@ mod tests {
+ 
+         assert_eq!(entry.throttle.next_backoff, backoff);
+     }
++
++    #[tokio::test]
++    async fn running_poll_does_not_leave_stopping() {
++        let service = service_with_online_server("s");
++        let generation = service.generation("s").unwrap();
++        service.update_state("s", ProviderStatus::Stopping, generation);
++        assert_eq!(service.get_state("s"), Some(ServerState::Stopping));
++
++        let generation = service.generation("s").unwrap();
++        assert_eq!(
++            service.update_state("s", ProviderStatus::Running, generation),
++            None
++        );
++        assert_eq!(service.get_state("s"), Some(ServerState::Stopping));
++
++        let generation = service.generation("s").unwrap();
++        assert_eq!(
++            service.update_state("s", ProviderStatus::Stopped, generation),
++            Some((ServerState::Stopping, ServerState::Sleeping))
++        );
++    }
++
++    #[tokio::test]
++    async fn wake_during_stopping_does_not_error() {
++        let service = Arc::new(service_with_online_server("s"));
++        service.mark_stopping_if_online("s");
++        assert_eq!(service.get_state("s"), Some(ServerState::Stopping));
++        service.wake("s").await.unwrap();
++        assert_eq!(service.get_state("s"), Some(ServerState::Stopping));
++    }
+ }
+diff --git a/plugins/infrarust-plugin-auth/src/handler.rs b/plugins/infrarust-plugin-auth/src/handler.rs
+index 82013b3..56f270f 100644
+--- a/plugins/infrarust-plugin-auth/src/handler.rs
++++ b/plugins/infrarust-plugin-auth/src/handler.rs
+@@ -6,10 +6,12 @@ use std::time::Duration;
+ 
+ use dashmap::DashMap;
+ use infrarust_api::event::BoxFuture;
++use infrarust_api::limbo::context::LimboEntryContext;
+ use infrarust_api::limbo::handler::{HandlerResult, LimboHandler, LimboOutcome, SessionEndReason};
+ use infrarust_api::limbo::session::LimboSession;
+ use infrarust_api::services::player_registry::PlayerRegistry;
+-use infrarust_api::types::{Component, PlayerId, TitleData};
++use infrarust_api::services::server_manager::{ServerManager, ServerState};
++use infrarust_api::types::{Component, PlayerId, ServerId, TitleData};
+ use tokio_util::sync::CancellationToken;
+ 
+ use crate::account::{AuthAccount, DisplayName, PremiumInfo, Username};
+@@ -23,6 +25,9 @@ struct AuthSessionState {
+     needs_register: bool,
+     username: Username,
+     force_completed: bool,
++    /// Cancelled when auth succeeds or the player leaves. Must not use the
++    /// limbo session token: that stays alive during server_wake.
++    reminder: CancellationToken,
+ }
+ 
+ #[derive(Default)]
+@@ -42,6 +47,7 @@ pub struct AuthHandler {
+     storage: Arc<dyn AuthStorage>,
+     config: Arc<AuthConfig>,
+     player_registry: Arc<dyn PlayerRegistry>,
++    server_manager: Arc<dyn ServerManager>,
+     dummy_hash: crate::account::PasswordHash,
+     blocked_passwords: HashSet<String>,
+     premium_cache: Option<Arc<PremiumCache>>,
+@@ -52,6 +58,7 @@ impl AuthHandler {
+         storage: Arc<dyn AuthStorage>,
+         config: Arc<AuthConfig>,
+         player_registry: Arc<dyn PlayerRegistry>,
++        server_manager: Arc<dyn ServerManager>,
+         dummy_hash: crate::account::PasswordHash,
+         blocked_passwords: HashSet<String>,
+         premium_cache: Option<Arc<PremiumCache>>,
+@@ -62,6 +69,7 @@ impl AuthHandler {
+             storage,
+             config,
+             player_registry,
++            server_manager,
+             dummy_hash,
+             blocked_passwords,
+             premium_cache,
+@@ -135,12 +143,14 @@ impl AuthHandler {
+     }
+ 
+     pub fn forget_player(&self, player_id: PlayerId) {
+-        self.sessions.remove(&player_id);
++        self.cleanup_session(player_id);
+         self.connections.remove(&player_id);
+     }
+ 
+     fn cleanup_session(&self, player_id: PlayerId) {
+-        self.sessions.remove(&player_id);
++        if let Some((_, state)) = self.sessions.remove(&player_id) {
++            state.reminder.cancel();
++        }
+     }
+ 
+     fn msg(&self, template: &str, replacements: &[(&str, &str)]) -> Component {
+@@ -200,6 +210,51 @@ impl AuthHandler {
+         });
+     }
+ 
++    fn target_server(session: &dyn LimboSession) -> Option<ServerId> {
++        match session.entry_context() {
++            LimboEntryContext::InitialConnection { target_server } => Some(target_server.clone()),
++            LimboEntryContext::KickedFromServer { server, .. } => Some(server.clone()),
++            LimboEntryContext::PluginRedirect { from_server } => from_server.clone(),
++            _ => None,
++        }
++    }
++
++    fn status_action_bar(state: Option<ServerState>) -> Component {
++        parse_colored(match state {
++            Some(ServerState::Sleeping) => "§7Server: §8Sleeping §7— login to start",
++            Some(ServerState::Starting) => "§7Server: §eStarting...",
++            Some(ServerState::Online) => "§7Server: §aOnline",
++            Some(ServerState::Stopping) => "§7Server: §6Stopping...",
++            Some(ServerState::Crashed) => "§7Server: §cCrashed",
++            Some(ServerState::Offline) => "§7Server: §8Offline",
++            Some(_) | None => "§7Server: §8Unknown",
++        })
++    }
++
++    fn spawn_status_task(&self, session: &dyn LimboSession, cancel_token: CancellationToken) {
++        let Some(server) = Self::target_server(session) else {
++            return;
++        };
++        let handle = session.handle();
++        let manager = Arc::clone(&self.server_manager);
++        let cancel = cancel_token;
++        tokio::spawn(async move {
++            // Spawn packets are sent after on_player_enter returns Hold; wait
++            // briefly so the first action-bar is not dropped in handshake.
++            tokio::select! {
++                () = tokio::time::sleep(Duration::from_millis(500)) => {}
++                () = cancel.cancelled() => return,
++            }
++            loop {
++                let _ = handle.send_action_bar(Self::status_action_bar(manager.get_state(&server)));
++                tokio::select! {
++                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
++                    () = cancel.cancelled() => break,
++                }
++            }
++        });
++    }
++
+     fn validate_password(&self, password: &str, username: &Username) -> Option<String> {
+         let policy = &self.config.password_policy;
+ 
+@@ -498,16 +553,19 @@ impl LimboHandler for AuthHandler {
+             let _ = session.send_message(self.msg(&self.config.messages.login_usage, &[]));
+         }
+ 
++        let reminder = CancellationToken::new();
+         self.sessions.insert(
+             player_id,
+             AuthSessionState {
+                 needs_register,
+                 username,
+                 force_completed: false,
++                reminder: reminder.clone(),
+             },
+         );
+ 
+-        self.spawn_reminder_task(player_id, session.cancellation_token());
++        self.spawn_reminder_task(player_id, reminder.clone());
++        self.spawn_status_task(session, reminder);
+ 
+         tracing::debug!(player_id = ?player_id, display_name, "Player entered auth limbo");
+ 
+@@ -590,7 +648,7 @@ mod tests {
+     use super::*;
+     use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+-    use infrarust_api::test_util::MockPlayerRegistry;
++    use infrarust_api::test_util::{MockPlayerRegistry, MockServerManager};
+ 
+     use crate::account::Username;
+     use crate::error::AuthStorageError;
+@@ -778,6 +836,7 @@ mod tests {
+             Arc::clone(&storage) as Arc<dyn AuthStorage>,
+             Arc::new(config),
+             Arc::new(MockPlayerRegistry::new()),
++            Arc::new(MockServerManager::new()),
+             dummy_hash,
+             HashSet::new(),
+             None,
+@@ -844,6 +903,7 @@ mod tests {
+             Arc::clone(&env.storage),
+             Arc::clone(&env.config),
+             Arc::clone(&env.registry) as Arc<dyn PlayerRegistry>,
++            Arc::new(MockServerManager::new()),
+             placeholder,
+             HashSet::new(),
+             None,
+diff --git a/plugins/infrarust-plugin-auth/src/lib.rs b/plugins/infrarust-plugin-auth/src/lib.rs
+index 2ed671d..f3d2653 100644
+--- a/plugins/infrarust-plugin-auth/src/lib.rs
++++ b/plugins/infrarust-plugin-auth/src/lib.rs
+@@ -170,6 +170,7 @@ impl Plugin for AuthPlugin {
+                 Arc::clone(&storage),
+                 Arc::clone(&config),
+                 ctx.player_registry(),
++                ctx.server_manager(),
+                 dummy_hash,
+                 blocked_passwords,
+                 premium_cache,
+diff --git a/plugins/infrarust-plugin-auth/src/test_support.rs b/plugins/infrarust-plugin-auth/src/test_support.rs
+index cc1aa81..5bbfe97 100644
+--- a/plugins/infrarust-plugin-auth/src/test_support.rs
++++ b/plugins/infrarust-plugin-auth/src/test_support.rs
+@@ -7,7 +7,7 @@ use std::sync::Arc;
+ 
+ use infrarust_api::limbo::LimboEntryContext;
+ use infrarust_api::services::player_registry::PlayerRegistry;
+-use infrarust_api::test_util::{MockPlayer, MockPlayerRegistry, RecordingLimboSession};
++use infrarust_api::test_util::{MockPlayer, MockPlayerRegistry, MockServerManager, RecordingLimboSession};
+ use infrarust_api::types::{Component, GameProfile, PlayerId, ProfileProperty, ServerId};
+ use tempfile::TempDir;
+ 
+@@ -112,6 +112,7 @@ impl TestEnv {
+             Arc::clone(&storage),
+             Arc::clone(&config),
+             Arc::clone(&registry) as Arc<dyn PlayerRegistry>,
++            Arc::new(MockServerManager::new()),
+             dummy_hash,
+             HashSet::new(),
+             None,
+diff --git a/plugins/infrarust-plugin-server-wake/Cargo.toml b/plugins/infrarust-plugin-server-wake/Cargo.toml
+index 440ce0c..83e58b7 100644
+--- a/plugins/infrarust-plugin-server-wake/Cargo.toml
++++ b/plugins/infrarust-plugin-server-wake/Cargo.toml
+@@ -19,6 +19,7 @@ workspace = true
+ [dependencies]
+ infrarust-api = { workspace = true }
+ serde = { workspace = true }
++serde_json = { workspace = true }
+ toml = { workspace = true }
+ dashmap = { workspace = true }
+ tokio = { workspace = true, features = ["fs"] }
+diff --git a/plugins/infrarust-plugin-server-wake/src/config.rs b/plugins/infrarust-plugin-server-wake/src/config.rs
+index 9c397e2..1d12d84 100644
+--- a/plugins/infrarust-plugin-server-wake/src/config.rs
++++ b/plugins/infrarust-plugin-server-wake/src/config.rs
+@@ -8,6 +8,62 @@ pub struct ServerWakeConfig {
+     pub timing: TimingConfig,
+     #[serde(default)]
+     pub messages: ServerWakeMessages,
++    /// Optional: only names listed in a Paper whitelist.json may wake a
++    /// sleeping server. Empty path = disabled (every login may wake it).
++    #[serde(default)]
++    pub whitelist: WhitelistConfig,
++}
++
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++pub struct WhitelistConfig {
++    /// Path to a Paper/vanilla whitelist.json. Re-read on every check, so
++    /// whitelist edits apply without restarting the gateway.
++    #[serde(default)]
++    pub path: String,
++    /// Names that are on the whitelist but must never wake the server
++    /// (e.g. AFK bots). Case-insensitive.
++    #[serde(default)]
++    pub never_wake: Vec<String>,
++    /// Kick message for a login that is not allowed to wake the server.
++    #[serde(default = "default_not_whitelisted_kick")]
++    pub not_whitelisted_kick: String,
++}
++
++fn default_not_whitelisted_kick() -> String {
++    "&cYou are not whitelisted on this server.".into()
++}
++
++impl WhitelistConfig {
++    /// Ok(true) = may wake. Ok(false) = must not wake. Err = unreadable list.
++    pub fn may_wake(&self, username: &str) -> Result<bool, String> {
++        if self.path.is_empty() {
++            return Ok(true);
++        }
++        let name = username.to_lowercase();
++        if self.never_wake.iter().any(|n| n.to_lowercase() == name) {
++            return Ok(false);
++        }
++        let text = std::fs::read_to_string(&self.path)
++            .map_err(|e| format!("cannot read whitelist {}: {e}", self.path))?;
++        let list: Vec<WhitelistEntry> = parse_whitelist_names(&text)
++            .map(|names| names.into_iter().map(|name| WhitelistEntry { name }).collect())
++            .map_err(|e| format!("cannot parse whitelist {}: {e}", self.path))?;
++        Ok(list.iter().any(|e| e.name.to_lowercase() == name))
++    }
++}
++
++#[derive(Deserialize)]
++struct WhitelistEntry {
++    #[serde(default)]
++    name: String,
++}
++
++/// Extract the "name" string values of a JSON array of objects.
++fn parse_whitelist_names(text: &str) -> Result<Vec<String>, String> {
++    let v: Vec<serde_json::Value> = serde_json::from_str(text).map_err(|e| e.to_string())?;
++    Ok(v.iter()
++        .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
++        .collect())
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/plugins/infrarust-plugin-server-wake/src/handler.rs b/plugins/infrarust-plugin-server-wake/src/handler.rs
+index b13e7f5..128d6ed 100644
+--- a/plugins/infrarust-plugin-server-wake/src/handler.rs
++++ b/plugins/infrarust-plugin-server-wake/src/handler.rs
+@@ -63,6 +63,7 @@ impl ServerWakeHandler {
+ 
+     fn spawn_animation(
+         state: Arc<WakeState>,
++        server_manager: Arc<dyn ServerManager>,
+         handle: infrarust_api::limbo::handle::SessionHandle,
+         player_id: PlayerId,
+         server: ServerId,
+@@ -94,9 +95,21 @@ impl ServerWakeHandler {
+                             ("count", &count),
+                         ];
+ 
++                        let stopping =
++                            server_manager.get_state(&server) == Some(ServerState::Stopping);
++                        let title_tpl = if stopping {
++                            &messages.stopping_title
++                        } else {
++                            &messages.starting_title
++                        };
++                        let subtitle_tpl = if stopping {
++                            &messages.stopping_subtitle
++                        } else {
++                            &messages.starting_subtitle
++                        };
+                         let title = TitleData::new(
+-                            Component::from_legacy_format(&messages.starting_title, vars),
+-                            Component::from_legacy_format(&messages.starting_subtitle, vars),
++                            Component::from_legacy_format(title_tpl, vars),
++                            Component::from_legacy_format(subtitle_tpl, vars),
+                         )
+                         .fade_in(0);
+                         let _ = handle.send_title(title);
+@@ -144,24 +157,71 @@ impl LimboHandler for ServerWakeHandler {
+                 return HandlerResult::Accept;
+             };
+ 
++            // Re-read once so a stop that started after the first get_state
++            // is not treated as Online (which would forward onto a dying Paper).
++            let current_state = self
++                .server_manager
++                .get_state(&target)
++                .unwrap_or(current_state);
++
+             match current_state {
+                 ServerState::Online => return HandlerResult::Accept,
+-                ServerState::Sleeping | ServerState::Crashed | ServerState::Offline => {
+-                    if let Err(e) = self.server_manager.wake(&target).await {
+-                        match e {
+-                            ServiceError::Unavailable(_) => {
+-                                tracing::info!(server = %target, error = %e, "server not started");
+-                            }
+-                            _ => {
+-                                tracing::error!(server = %target, error = %e, "failed to start server");
+-                            }
+-                        }
++                _ => {}
++            }
++
++            // Whitelist gate: a login that is not on Paper's whitelist (or is a
++            // never-wake name such as an AFK bot) must not start a sleeping
++            // server. It is still forwarded once the server is up, and Paper
++            // applies its own whitelist.
++            if current_state != ServerState::Online {
++                let wl = &self.state.config.whitelist;
++                match wl.may_wake(&session.profile().username) {
++                    Ok(true) => {}
++                    Ok(false) => {
++                        tracing::info!(
++                            player = %session.profile().username,
++                            server = %target,
++                            "login is not allowed to wake the server; not starting it"
++                        );
++                        return HandlerResult::Deny(Component::from_legacy(&wl.not_whitelisted_kick));
++                    }
++                    Err(e) => {
++                        tracing::error!(error = %e, "whitelist check failed; not starting the server");
+                         return HandlerResult::Deny(Component::from_legacy(
+                             &self.state.config.messages.failed_kick,
+                         ));
+                     }
+                 }
+-                ServerState::Starting | ServerState::Stopping => {}
++            }
++
++            match current_state {
++                ServerState::Online => return HandlerResult::Accept,
++                ServerState::Sleeping
++                | ServerState::Crashed
++                | ServerState::Offline
++                | ServerState::Stopping => {
++                    if let Err(e) = self.server_manager.wake(&target).await {
++                        // Stopping: wake() is a no-op success. If it ever
++                        // errors, still hold rather than kicking — shutdown
++                        // is already in flight and we will retry on Sleeping.
++                        if current_state == ServerState::Stopping {
++                            tracing::warn!(server = %target, error = %e, "wake during stop failed; waiting for shutdown");
++                        } else {
++                            match e {
++                                ServiceError::Unavailable(_) => {
++                                    tracing::info!(server = %target, error = %e, "server not started");
++                                }
++                                _ => {
++                                    tracing::error!(server = %target, error = %e, "failed to start server");
++                                }
++                            }
++                            return HandlerResult::Deny(Component::from_legacy(
++                                &self.state.config.messages.failed_kick,
++                            ));
++                        }
++                    }
++                }
++                ServerState::Starting => {}
+                 _ => {}
+             }
+ 
+@@ -196,6 +256,7 @@ impl LimboHandler for ServerWakeHandler {
+ 
+             Self::spawn_animation(
+                 Arc::clone(&self.state),
++                Arc::clone(&self.server_manager),
+                 handle,
+                 session.player_id(),
+                 target.clone(),
+diff --git a/plugins/infrarust-plugin-server-wake/src/lib.rs b/plugins/infrarust-plugin-server-wake/src/lib.rs
+index ded5f21..8f071ba 100644
+--- a/plugins/infrarust-plugin-server-wake/src/lib.rs
++++ b/plugins/infrarust-plugin-server-wake/src/lib.rs
+@@ -62,9 +62,15 @@ impl Plugin for ServerWakePlugin {
+             }))?;
+ 
+             let wake_state = Arc::clone(&state);
++            let server_manager = ctx.server_manager();
+             ctx.event_bus()
+                 .subscribe::<ServerStateChangeEvent, _>(EventPriority::NORMAL, move |event| {
+-                    handle_state_change(&wake_state, &event.server, event.new_state)
++                    handle_state_change(
++                        &wake_state,
++                        &server_manager,
++                        &event.server,
++                        event.new_state,
++                    )
+                 });
+ 
+             {
+@@ -96,10 +102,33 @@ impl Plugin for ServerWakePlugin {
+ 
+ fn handle_state_change(
+     state: &WakeState,
++    server_manager: &Arc<dyn infrarust_api::services::server_manager::ServerManager>,
+     server_id: &infrarust_api::types::ServerId,
+     new_state: ServerState,
+ ) {
+     match new_state {
++        ServerState::Sleeping => {
++            let players = state.players_waiting_for(server_id);
++            if players.is_empty() {
++                return;
++            }
++            tracing::info!(
++                server = %server_id,
++                count = players.len(),
++                "server finished stopping, starting it for waiting player(s)"
++            );
++            let manager = Arc::clone(server_manager);
++            let server = server_id.clone();
++            tokio::spawn(async move {
++                if let Err(e) = manager.wake(&server).await {
++                    tracing::error!(
++                        server = %server,
++                        error = %e,
++                        "failed to start server after shutdown; players will wait for timeout or retry"
++                    );
++                }
++            });
++        }
+         ServerState::Online => {
+             let players = state.players_waiting_for(server_id);
+             if players.is_empty() {

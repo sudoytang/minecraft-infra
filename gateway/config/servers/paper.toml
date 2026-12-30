@@ -1,0 +1,31 @@
+name = "paper"
+domains = ["*"]
+addresses = ["172.30.0.10:25565"]
+proxy_mode = "offline"
+forwarding_mode = "none"
+limbo_handlers = ["server_wake"]
+disconnect_message = "§c服务器暂时无法连接，请稍后再试。"
+
+[motd.online]
+text = "§aPrivate Paper Server"
+version_name = "26.2"
+
+[motd.sleeping]
+text = "§7Private Paper Server §8— 休眠中，进入即可唤醒"
+version_name = "Sleeping"
+
+[motd.starting]
+text = "§ePrivate Paper Server §7— 启动中..."
+version_name = "Starting"
+
+[timeouts]
+connect = "15s"
+
+[server_manager]
+type = "crafty"
+api_url = "http://172.30.0.10:8765"
+api_key = "REPLACED_AT_DEPLOY"
+server_id = "paper"
+start_timeout = "180s"
+shutdown_after = "5m"
+poll_interval = "2s"

@@ -50,6 +50,8 @@ Failures of any cron job / supervised program POST to the Grok Bot webhook
 | `client-pack/` | HMCL/Modrinth client modpack builder + small `.mrpack` | host `~/minecraft-staging` |
 | `legacy/` | retired: `node-afk-bot/` (mineflayer, replaced by Azalea 2026-10-14), `v1-host/` (pre-Docker systemd deployment, replaced by docker v2 2026-10-13) | reference only |
 | `terraria/` | vanilla Terraria dedicated server compose + unit (sidecar, not part of the Minecraft stack) | host `/opt/terraria` |
+| `gateway/` | on-demand Minecraft gateway (Infrarust) config, patches, deploy/rollback scripts. **Staged, not deployed.** See `gateway/README.md` | staged in `~/gateway-staging` on the host |
+| `docker/ondemand/`, `docker/compose.gateway.yaml` | container scripts and compose for on-demand mode (bind-mounted by the gateway compose) | staged |
 | `tools/` | `sync-from-live.sh`, `redact.sh`, `secret-scan.sh` | this repo |
 
 ## Rebuild / deploy
