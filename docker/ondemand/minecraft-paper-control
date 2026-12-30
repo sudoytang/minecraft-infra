@@ -113,11 +113,14 @@ def start_paper() -> tuple[int, str]:
         if state in ("RUNNING", "STARTING"):
             return 200, json.dumps({"status": "ok"})
         _stopping.clear()
-        p = subprocess.run(SUPERVISORCTL + ["start", "paper"], capture_output=True, text=True)
-        out = (p.stdout + p.stderr).strip()
-        log(f"start paper: {out}")
-        if "ERROR" in out and "already started" not in out:
-            return 500, json.dumps({"status": "error", "error": out})
+        # `supervisorctl start` blocks for startsecs (20s); the gateway's HTTP
+        # client gives up sooner and kicks the player. Start in the background
+        # and answer at once; the gateway then polls /stats until Paper is up.
+        def _bg_start() -> None:
+            p = subprocess.run(SUPERVISORCTL + ["start", "paper"], capture_output=True, text=True)
+            log(f"start paper: {(p.stdout + p.stderr).strip()}")
+        threading.Thread(target=_bg_start, daemon=True).start()
+        log("start paper: requested")
         return 200, json.dumps({"status": "ok"})
 
 

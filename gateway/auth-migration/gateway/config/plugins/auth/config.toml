@@ -1,0 +1,68 @@
+[storage]
+backend = "json"
+path = "accounts.json"
+auto_save_interval_seconds = 60
+
+[hashing]
+argon2_memory_cost = 19456
+argon2_time_cost = 2
+argon2_parallelism = 1
+# AuthMe bcrypt hashes are verified directly and upgraded to Argon2id after a successful login.
+migrate_legacy_hashes = true
+
+[password_policy]
+# Same limits as the old AuthMe config (minPasswordLength 10, passwordMaxLength 64).
+min_length = 10
+max_length = 64
+blocked_passwords_file = "blocked_passwords.txt"
+check_username = true
+
+[security]
+max_login_attempts = 5
+login_timeout_seconds = 90
+title_reminder_interval_seconds = 5
+
+[admin]
+admin_usernames = []
+
+[messages]
+login_title = "&6请登录"
+login_subtitle = "&7/login <密码>"
+login_success = "&a登录成功！"
+login_fail = "&c密码错误！&7（还剩 {attempts_left}/{max_attempts} 次机会）"
+login_max_attempts = "&c登录失败次数过多。"
+login_timeout = "&c登录超时，请重新连接。"
+login_usage = "&c用法：/login <密码>"
+register_title = "&6欢迎，{username}！"
+register_subtitle = "&7/register <密码> <确认密码>"
+register_success = "&a注册成功！"
+register_password_mismatch = "&c两次输入的密码不一致。"
+register_password_too_short = "&c密码至少需要 {min_length} 个字符。"
+register_password_too_long = "&c密码最多 {max_length} 个字符。"
+register_password_is_username = "&c密码不能和用户名相同。"
+register_password_blocked = "&c这个密码太常见了，请换一个。"
+register_account_exists = "&c这个名字已经注册过了，请使用 /login <密码>。"
+register_usage = "&c用法：/register <密码> <确认密码>"
+changepassword_success = "&a密码修改成功。"
+changepassword_wrong_old = "&c原密码不正确。"
+changepassword_usage = "&c用法：/changepassword <原密码> <新密码>"
+unregister_success = "&a你的账号已删除。"
+unregister_wrong_password = "&c密码不正确。"
+unregister_usage = "&c用法：/unregister <密码>"
+forcelogin_success = "&a已强制登录 {username}。"
+forcelogin_not_in_limbo = "&c{username} 不在登录大厅中。"
+forcelogin_not_found = "&c找不到玩家：{username}"
+forceunregister_success = "&a已删除 {username} 的账号。"
+forceunregister_not_found = "&c找不到 {username} 的账号。"
+forcechangepassword_success = "&a已修改 {username} 的密码。"
+forcechangepassword_not_found = "&c找不到 {username} 的账号。"
+forcechangepassword_usage = "&c用法：/forcechangepassword <用户名> <密码>"
+admin_no_permission = "&c你没有权限使用这个命令。"
+authreload_success = "&a登录配置已重新加载。"
+reminder_title = "&6请先登录"
+reminder_subtitle = "&7已注册：/login <密码>　新玩家：/register <密码> <确认密码>"
+unknown_command = "&7可用命令：&f/login&7、&f/register"
+
+# Offline-mode server: never ask Mojang about premium names.
+[premium]
+enabled = false
