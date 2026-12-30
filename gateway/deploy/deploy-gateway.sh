@@ -73,7 +73,7 @@ note "install files"
 mkdir -p "$OPT/gateway/config" "$OPT/gateway/secret" "$OPT/ondemand"
 cp -a "$STAGE/gateway/config/." "$OPT/gateway/config/"
 if [[ ! -s $OPT/gateway/secret/crafty.key ]]; then
-  ( umask 077; tr -dc 'A-Za-z0-9' </dev/urandom | head -c 40 > "$OPT/gateway/secret/crafty.key" )
+  ( umask 077; python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(20))' > "$OPT/gateway/secret/crafty.key" )
 fi
 chmod 700 "$OPT/gateway/secret"
 chmod 600 "$OPT/gateway/secret/crafty.key"
