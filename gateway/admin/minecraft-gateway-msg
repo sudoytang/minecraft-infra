@@ -1,0 +1,56 @@
+#!/usr/bin/python3
+"""Edit lobby auth messages without general root.
+Usage (via sudo, NOPASSWD for ytang):
+  minecraft-gateway-msg list
+  minecraft-gateway-msg set <key> <value>     # key must already exist in [messages]
+  minecraft-gateway-msg reload                # restart gateway container only
+"""
+import os, re, shutil, subprocess, sys, time
+
+CONF = "/opt/minecraft/gateway/config/plugins/auth/config.toml"
+BACKUP_DIR = "/opt/minecraft-gateway-backup/msg-edits"
+COMPOSE = ["/usr/bin/docker", "compose", "-f", "/opt/minecraft/compose.yaml"]
+os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+def die(m):
+    print("error: " + m, file=sys.stderr); sys.exit(2)
+
+def messages_section(lines):
+    start = end = None
+    for i, l in enumerate(lines):
+        if l.strip() == "[messages]": start = i
+        elif start is not None and l.strip().startswith("["): end = i; break
+    if start is None: die("no [messages] section")
+    return start, end if end is not None else len(lines)
+
+def main():
+    a = sys.argv[1:]
+    if not a: die(__doc__)
+    lines = open(CONF, encoding="utf-8").read().split("\n")
+    s, e = messages_section(lines)
+    keyre = re.compile(r'^([a-z_]+) = "(.*)"$')
+    if a[0] == "list" and len(a) == 1:
+        for l in lines[s+1:e]:
+            if keyre.match(l): print(l)
+        return
+    if a[0] == "reload" and len(a) == 1:
+        subprocess.run(COMPOSE + ["restart", "gateway"], check=True); return
+    if a[0] == "set" and len(a) == 3:
+        key, val = a[1], a[2]
+        if not re.fullmatch(r"[a-z_]{1,64}", key): die("bad key")
+        if len(val) > 200 or any(c in val for c in '"\\\n\r\t') or any(ord(c) < 32 for c in val):
+            die("value must be <=200 chars, no quotes/backslashes/control chars")
+        for i in range(s+1, e):
+            m = keyre.match(lines[i])
+            if m and m.group(1) == key:
+                os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+                shutil.copy2(CONF, os.path.join(BACKUP_DIR, "config.toml." + time.strftime("%Y%m%d-%H%M%S")))
+                lines[i] = f'{key} = "{val}"'
+                tmp = CONF + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f: f.write("\n".join(lines))
+                shutil.copymode(CONF, tmp); os.chown(tmp, 0, 0); os.replace(tmp, CONF)
+                print(lines[i]); print("saved; run 'reload' to apply"); return
+        die("unknown key " + key)
+    die(__doc__)
+
+main()

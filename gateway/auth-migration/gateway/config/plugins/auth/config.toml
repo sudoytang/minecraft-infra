@@ -60,7 +60,7 @@ forcechangepassword_usage = "&c用法：/forcechangepassword <用户名> <密码
 admin_no_permission = "&c你没有权限使用这个命令。"
 authreload_success = "&a登录配置已重新加载。"
 reminder_title = "&6请先登录"
-reminder_subtitle = "&7已注册：/login <密码>　新玩家：/register <密码> <确认密码>"
+reminder_subtitle = "&7输入 &f/login <密码>&7 登录，新玩家用 &f/register"
 unknown_command = "&7可用命令：&f/login&7、&f/register"
 
 # Offline-mode server: never ask Mojang about premium names.
